@@ -1,9 +1,13 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
 using InvestmentReturnService.Models;
 using InvestmentReturnService.Services;
 
 namespace InvestmentReturnService.Controllers;
 
+/// <summary>
+/// Контроллер микросервиса №2 — расчёт доходности инвестиций в недвижимость.
+/// </summary>
 [ApiController]
 [Route("api/[controller]")]
 public class InvestmentController : ControllerBase
@@ -22,13 +26,24 @@ public class InvestmentController : ControllerBase
         _httpClient = httpClientFactory.CreateClient("RentalService");
     }
 
-    // 1. POST: обычный расчет доходности
+    /// <summary>
+    /// Рассчитывает доходность инвестиций по заданным параметрам.
+    /// </summary>
+    /// <remarks>
+    /// Пользователь самостоятельно задаёт годовой доход. Если ожидаемая инфляция не указана (0),
+    /// сервис автоматически запрашивает актуальные данные об инфляции у API ЦБ РФ.
+    /// </remarks>
+    /// <param name="parameters">Параметры: стоимость покупки, ремонт, оформление, годовой доход, инфляция.</param>
+    /// <returns>Отчёт о доходности: суммарные вложения, номинальная и реальная доходность, срок окупаемости.</returns>
+    /// <response code="200">Расчёт выполнен успешно.</response>
+    /// <response code="400">Некорректные входные данные.</response>
     [HttpPost("calculate")]
+    [ProducesResponseType(typeof(InvestmentReturnReport), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> Calculate([FromBody] InvestmentParams parameters)
     {
         try
         {
-            // Если инфляция не передана, идем в ЦБ
             if (parameters.ExpectedInflation == 0)
             {
                 parameters.ExpectedInflation = await _inflationClient.GetExpectedInflationAsync();
@@ -39,32 +54,43 @@ public class InvestmentController : ControllerBase
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(new { error = ex.Message });
+            return BadRequest(new ErrorResponse { Error = ex.Message });
         }
     }
 
+    /// <summary>
+    /// Рассчитывает доходность инвестиций, автоматически получив годовой доход из Сервиса №1 по ID.
+    /// </summary>
+    /// <remarks>
+    /// Сервис обращается к первому микросервису (RentalIncomeService) по переданному ID расчёта
+    /// и получает готовое значение годового дохода после налога. После этого рассчитывается
+    /// доходность и срок окупаемости.
+    /// </remarks>
+    /// <param name="parameters">Параметры инвестиций и ID расчёта из Сервиса №1.</param>
+    /// <returns>Годовой доход, полученный из Сервиса №1, и итоговый отчёт о доходности.</returns>
+    /// <response code="200">Расчёт выполнен успешно.</response>
+    /// <response code="400">Не передан ID или Сервис №1 недоступен.</response>
     [HttpPost("calculate-from-rental")]
+    [ProducesResponseType(typeof(RentalBasedInvestmentResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> CalculateFromRental([FromBody] InvestmentParams parameters)
     {
         try
         {
             if (string.IsNullOrWhiteSpace(parameters.RentalReportId))
             {
-                return BadRequest(new { error = "Не передан id_расчета из первого сервиса" });
+                return BadRequest(new ErrorResponse { Error = "Не передан id_расчета из первого сервиса" });
             }
 
-            // 1. Запрашиваем готовый доход у первого сервиса по ID
             var response = await _httpClient.GetAsync($"/api/rental/income/{parameters.RentalReportId}");
-
             if (!response.IsSuccessStatusCode)
             {
-                return BadRequest(new { error = "Не удалось получить доход по указанному ID из Сервиса №1" });
+                return BadRequest(new ErrorResponse { Error = "Не удалось получить доход по указанному ID из Сервиса №1" });
             }
 
-            var incomeData = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            var incomeData = await response.Content.ReadFromJsonAsync<JsonElement>();
             decimal annualIncome = incomeData.GetProperty("annual_income").GetDecimal();
 
-            // 2. Подставляем доход и считаем окупаемость
             parameters.AnnualIncome = annualIncome;
 
             if (parameters.ExpectedInflation == 0)
@@ -74,15 +100,27 @@ public class InvestmentController : ControllerBase
 
             var report = _calcService.Calculate(parameters);
 
-            return Ok(new
+            return Ok(new RentalBasedInvestmentResponse
             {
-                service1_income = annualIncome, // Показываем, сколько взяли из 1-го сервиса
-                result = report
+                Service1Income = annualIncome,
+                Result = report
             });
         }
         catch (Exception ex)
         {
-            return StatusCode(500, new { error = ex.Message });
+            return StatusCode(500, new ErrorResponse { Error = ex.Message });
         }
+    }
+
+    /// <summary>
+    /// Проверка работоспособности сервиса.
+    /// </summary>
+    /// <returns>Статус сервиса.</returns>
+    /// <response code="200">Сервис доступен.</response>
+    [HttpGet("health")]
+    [ProducesResponseType(typeof(HealthResponse), StatusCodes.Status200OK)]
+    public IActionResult Health()
+    {
+        return Ok(new HealthResponse { Status = "Сервис №2 работает" });
     }
 }
